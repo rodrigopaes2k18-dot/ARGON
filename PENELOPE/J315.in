@@ -1,0 +1,67 @@
+C ==========================================================================
+C ARGON - Autonomous Radiometric Geiger with Online Networking
+C Arquivo de Controle de Simulacao Monte Carlo (PENELOPE / PENNUC)
+C Autor: Rodrigo Barros Paes - FURG
+C ==========================================================================
+C Descricao e Configuracoes do Cenario:
+C - Detector: Tubo Geiger-Muller J315 (geometria definida em J315.geo)
+C - Fonte Radioativa: Decaimento nuclear do Y-90 (arquivo Y-90.nuc),
+C   posicionada a 30,0 cm da parede externa do tubo (gap de ar = 30,0 cm;
+C   posicao da matriz ativa em Y = 31,355 cm, Z = 3,1 cm)
+C - Parametros de Transporte (MSIMPA):
+C     * EABS = 100 eV (1.0E2) no gas sensivel (Gas_150.mat)
+C     * EABS = 10 keV (1.0E4) nos componentes solidos e no ar
+C     * Demais parametros de transporte mantidos na definicao padrao (0.0)
+C - Definicao Geometrica (DSMAX):
+C     * Passo maximo de transporte fixado em 0,1 cm nos corpos 2, 3 e 4
+C       (cilindro central e calotas superior/inferior do gas sensivel)
+C - Detector Virtual (ENDETC): Espectro de deposicao de energia de 0 a
+C   3,0 MeV (1000 canais) nos corpos 2, 3 e 4 (volume gasoso ativo)
+C - Historias Primarias (NSIMSH): 1.0E7 particulas por execucao
+C ==========================================================================
+TITLE  J315
+       .
+       >>>>>>>> Source definition.
+SKPAR  0
+SRNUCL Y-90.nuc
+SPOSIT 0.0, 31.355, 3.1
+SBOX   0.15, 0.005, 0.15
+       .
+       >>>>>>>> Material data
+MFNAME W.mat
+MSIMPA 1.0E4,1.0E4,1.0E4, 0.0,0.0, 0.0,0.0
+MFNAME Gas_150.mat
+MSIMPA 1.0E2,1.0E2,1.0E2, 0.0,0.0, 0.0,0.0
+MFNAME Glass.Pyrex.mat
+MSIMPA 1.0E4,1.0E4,1.0E4, 0.0,0.0, 0.0,0.0
+MFNAME Air.mat
+MSIMPA 1.0E4,1.0E4,1.0E4, 0.0,0.0, 0.0,0.0
+MFNAME Al.mat                   
+MSIMPA 1.0E4,1.0E4,1.0E4, 0.0,0.0, 0.0,0.0
+MFNAME Stainless_Steel.mat      
+MSIMPA 1.0E4,1.0E4,1.0E4, 0.0,0.0, 0.0,0.0
+MFNAME Silver_Matrix.mat        
+MSIMPA 1.0E4,1.0E4,1.0E4, 0.0,0.0, 0.0,0.0
+MFNAME Wood.mat
+MSIMPA 1.0E4,1.0E4,1.0E4, 0.0,0.0, 0.0,0.0
+MFNAME SnO2.mat
+MSIMPA 1.0E4,1.0E4,1.0E4, 0.0,0.0, 0.0,0.0
+       .
+       >>>>>>>> Geometry definition.
+GEOMFN J315.geo
+DSMAX  2, 0.1
+DSMAX  3, 0.1
+DSMAX  4, 0.1
+       .
+       >>>>>>>> Detectores
+ENDETC 0.0, 3.0E6, 1000             [Janela 0 a 1 MeV] &
+EDBODY 2
+EDBODY 3
+EDBODY 4
+       .
+       >>>>>>>> Job properties.
+DUMPTO dump.dmp
+DUMPP  43200
+NSIMSH 1.0E7
+TIME   4.36E17
+RSEED  27, 10

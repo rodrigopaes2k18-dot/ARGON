@@ -1,0 +1,298 @@
+// ==========================================================================
+// ARGON - Autonomous Radiometric Geiger with Online Networking
+// Versão: 1.0
+// Autor: Rodrigo Paes
+// Data: 01/10/2025
+// ==========================================================================
+
+// --- BIBLIOTECAS E DRIVERS ---
+#include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <WiFi.h>
+
+// --- DEFINIÇÕES E CONFIGURAÇÕES ---
+// Pinos de Hardware
+#define COUNTER_PIN 32
+#define BUTTON_DISPLAY_PIN 25     // Botão para controlar o display
+#define BATT_ADC_PIN 35           // Pino para leitura da bateria
+#define POWER_HOLD_PIN 26         // Pino que mantém o sistema ligado
+
+// Configurações do Display
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET    -1
+#define DISPLAY_ON_TIME_MS 30000
+
+// Configurações de Medição
+#define CPM_TO_USV_FACTOR 0.0057
+#define BATT_VOLTAGE_DIVIDER 4.0
+#define BATT_NUM_READINGS 20
+const float BATT_VOLTAGE_FULL = 12.6;
+const float BATT_VOLTAGE_EMPTY = 9.0;
+#define BATT_VOLTAGE_MIN_SAFE 9.3 // Limite para desligamento automático
+
+// --- CONFIGURAÇÕES DE REDE ---
+const char* ssid = "SEU_SSID_WIFI";
+const char* password = "SUA_SENHA_WIFI";
+const char* server = "api.thingspeak.com";
+String writeApiKey = "SUA_THINGSPEAK_WRITE_API_KEY";
+
+// --- VARIÁVEIS GLOBAIS ---
+volatile unsigned long totalPulseCount = 0;
+volatile unsigned long cumulativePulseCount = 0;
+volatile unsigned long lastInterruptTime = 0;
+const unsigned long debounceDelay_us = 1000;
+unsigned long startTime = 0;
+unsigned long lastPrintTime = 0;
+unsigned long lastCpmTime = 0;
+unsigned long lastReconnectAttempt = 0;
+const int cpmHistorySize = 10;
+int cpmHistory[cpmHistorySize] = {0};
+int historyIndex = 0;
+int minutesRecorded = 0;
+float averageCpm = 0.0;
+float stdDevCpm = 0.0;
+unsigned long displayOnTimestamp = 0;
+bool displayIsOn = true;
+bool wifiFirstConnectMessage = true;
+int batteryPercent = 0;
+float realBatteryVoltage = 0.0;
+
+// --- OBJETOS ---
+WiFiClient client;
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+
+// Função que executa o desligamento de emergência ---
+void enterShutdownMode() {
+  Serial.println("!!! ATENCAO: TENSAO DA BATERIA CRITICA. DESLIGANDO. !!!");
+
+  // Envia uma última mensagem se o Wi-Fi estiver conectado
+  if (WiFi.status() == WL_CONNECTED && client.connect(server, 80)) {
+    String postStr = writeApiKey + "&status=SHUTDOWN_LOW_BATTERY";
+    client.print("POST /update HTTP/1.1\nHost: api.thingspeak.com\nConnection: close\nX-THINGSPEAKAPIKEY: "+writeApiKey+"\nContent-Type: application/x-www-form-urlencoded\nContent-Length: "+String(postStr.length())+"\n\n"+postStr);
+    delay(500);
+    client.stop();
+  }
+  
+  // Mostra uma mensagem final no display
+  display.ssd1306_command(SSD1306_DISPLAYON);
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(10, 20);
+  display.println("BATERIA FRACA");
+  display.setCursor(10, 30);
+  display.println("DESLIGANDO...");
+  display.display();
+  delay(2000);
+  display.ssd1306_command(SSD1306_DISPLAYOFF);
+
+  // Ação final: corta a própria energia
+  digitalWrite(POWER_HOLD_PIN, LOW);
+}
+
+
+// --- FUNÇÃO DE INTERRUPÇÃO (ISR) ---
+void IRAM_ATTR countPulse() {
+  if (micros() - lastInterruptTime > debounceDelay_us) {
+    totalPulseCount++;
+    cumulativePulseCount++;
+    lastInterruptTime = micros();
+  }
+}
+
+// --- FUNÇÃO PARA LER A BATERIA ---
+void readBattery() {
+  long totalAdcValue = 0;
+  for (int i = 0; i < BATT_NUM_READINGS; i++) {
+    totalAdcValue += analogRead(BATT_ADC_PIN);
+    delay(1);
+  }
+  int averageAdcValue = totalAdcValue / BATT_NUM_READINGS;
+  
+  float pinVoltage = averageAdcValue * (3.3 / 4095.0);
+  realBatteryVoltage = pinVoltage * BATT_VOLTAGE_DIVIDER;
+
+  long percent_temp = map(realBatteryVoltage * 100, BATT_VOLTAGE_EMPTY * 100, BATT_VOLTAGE_FULL * 100, 0, 100);
+  batteryPercent = constrain(percent_temp, 0, 100);
+}
+
+
+// --- SETUP ---
+void setup() {
+  // A primeira ação de todas é travar a energia
+  pinMode(POWER_HOLD_PIN, OUTPUT);
+  digitalWrite(POWER_HOLD_PIN, HIGH);
+  
+  Serial.begin(115200);
+  Serial.println("Sistema Iniciado.");
+
+  if(!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println(F("Falha ao iniciar display SSD1306"));
+  }
+  
+  WiFi.begin(ssid, password);
+  
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0,0);
+  display.println("ARGON v1.0 Iniciado.");
+  display.display();
+  delay(3000);
+
+  pinMode(COUNTER_PIN, INPUT);
+  attachInterrupt(digitalPinToInterrupt(COUNTER_PIN), countPulse, FALLING);
+  pinMode(BUTTON_DISPLAY_PIN, INPUT_PULLUP);
+  
+  startTime = millis();
+  displayOnTimestamp = millis();
+}
+
+// --- LOOP PRINCIPAL ---
+void loop() {
+  // Bloco de verificação de segurança da bateria
+  // A cada 10 segundos, verifica a tensão.
+  static unsigned long lastBatteryCheck = 0;
+  if (millis() - lastBatteryCheck > 10000) {
+    readBattery();
+    // A condição 'startTime > 10000' evita um desligamento falso na inicialização
+    if (realBatteryVoltage < BATT_VOLTAGE_MIN_SAFE && startTime > 10000) {
+      enterShutdownMode();
+    }
+    lastBatteryCheck = millis();
+  }
+
+  // Lógica de reconexão não-bloqueante para Wi-Fi
+  if (WiFi.status() != WL_CONNECTED) {
+    wifiFirstConnectMessage = true;
+    if (millis() - lastReconnectAttempt > 30000) {
+      lastReconnectAttempt = millis();
+      WiFi.begin(ssid, password);
+      Serial.println("Wi-Fi perdido. Tentando reconectar...");
+    }
+  } else {
+    if (wifiFirstConnectMessage) {
+      Serial.println("\nWi-Fi conectado!");
+      Serial.print("Endereco de IP: ");
+      Serial.println(WiFi.localIP());
+      wifiFirstConnectMessage = false;
+    }
+  }
+
+  // Bloco de Cálculo e Publicação
+  if (millis() - lastCpmTime >= 60000) {
+    int currentCpm;
+    noInterrupts();
+    currentCpm = totalPulseCount;
+    totalPulseCount = 0;
+    interrupts();
+    
+    cpmHistory[historyIndex] = currentCpm;
+    historyIndex = (historyIndex + 1) % cpmHistorySize;
+    if (minutesRecorded < cpmHistorySize) minutesRecorded++;
+
+    float sum = 0;
+    for (int i = 0; i < minutesRecorded; i++) { sum += cpmHistory[i]; }
+    if (minutesRecorded > 0) averageCpm = sum / minutesRecorded;
+
+    float sumOfSquares = 0;
+    for (int i = 0; i < minutesRecorded; i++) { sumOfSquares += pow(cpmHistory[i] - averageCpm, 2); }
+    if (minutesRecorded > 1) {
+      stdDevCpm = sqrt(sumOfSquares / (minutesRecorded - 1));
+    } else {
+      stdDevCpm = 0;
+    }
+
+    if (WiFi.status() == WL_CONNECTED) {
+      if (client.connect(server, 80)) {
+        String postStr = writeApiKey;
+        postStr += "&field1=" + String(currentCpm);
+        postStr += "&field2=" + String(averageCpm, 1);
+        postStr += "&field3=" + String(stdDevCpm, 1);
+        postStr += "&field4=" + String(realBatteryVoltage, 2);
+
+        client.print("POST /update HTTP/1.1\n");
+        client.print("Host: api.thingspeak.com\n");
+        client.print("Connection: close\n");
+        client.print("X-THINGSPEAKAPIKEY: " + writeApiKey + "\n");
+        client.print("Content-Type: application/x-www-form-urlencoded\n");
+        client.print("Content-Length: " + String(postStr.length()) + "\n\n");
+        client.print(postStr);
+        Serial.print("Dados enviados para o ThingSpeak. Contagem do minuto: ");
+        Serial.println(currentCpm);
+        delay(450);
+      }
+      client.stop();
+    } else {
+      Serial.println("Wi-Fi desconectado. Nao foi possivel enviar dados.");
+    }
+    
+    lastCpmTime = millis();
+  }
+
+  // Controle do Display por Botão
+  if (digitalRead(BUTTON_DISPLAY_PIN) == LOW) {
+    display.ssd1306_command(SSD1306_DISPLAYON);
+    displayIsOn = true;
+    displayOnTimestamp = millis();
+    delay(400);
+  }
+
+  // Timer de Inatividade do Display
+  if (displayIsOn && (millis() - displayOnTimestamp > DISPLAY_ON_TIME_MS)) {
+    display.ssd1306_command(SSD1306_DISPLAYOFF);
+    displayIsOn = false;
+  }
+  
+  // Atualização Periódica do Display
+  if (displayIsOn && (millis() - lastPrintTime >= 1000)) {
+    // A leitura da bateria agora é feita no bloco de verificação de segurança
+    
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setCursor(0, 0);
+    display.print("CPM: ");
+    display.print(averageCpm, 1);
+    display.print(" +/- ");
+    display.print(stdDevCpm, 1);
+    
+    float doseRate = averageCpm * CPM_TO_USV_FACTOR;
+    display.setCursor(0, 9);
+    display.print("Dose: ");
+    display.print(doseRate, 3);
+    display.print(" uSv/h");
+    
+    unsigned long currentMinuteRuntime = (millis() - lastCpmTime) / 1000;
+    display.setCursor(0, 24);
+    display.print("Coleta: ");
+    display.print(totalPulseCount);
+    display.print(" (");
+    display.print(currentMinuteRuntime);
+    display.print("s)");
+    
+    unsigned long totalMinutes = (millis() - startTime) / 60000;
+    display.setCursor(0, 40);
+    display.print("Total: ");
+    display.print(cumulativePulseCount);
+    display.print(" em ");
+    display.print(totalMinutes);
+    display.print("min");
+    
+    display.setCursor(0, 56);
+    if (WiFi.status() == WL_CONNECTED) {
+      display.print("[Wi-Fi OK]");
+    } else {
+      display.print("[Wi-Fi SEM SINAL]");
+    }
+    display.print(" [Bat:");
+    display.print(batteryPercent);
+    display.print("%]");
+    
+    display.display();
+    lastPrintTime = millis();
+  }
+}
