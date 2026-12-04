@@ -9,9 +9,10 @@ C - Fonte Radioativa: Decaimento nuclear do Y-90 (arquivo Y-90.nuc),
 C   posicionada a 30,0 cm da parede externa do tubo (gap de ar = 30,0 cm;
 C   posicao da matriz ativa em Y = 31,355 cm, Z = 3,1 cm)
 C - Parametros de Transporte (MSIMPA):
-C     * EABS = 100 eV (1.0E2) no gas sensivel (Gas_150.mat)
-C     * EABS = 10 keV (1.0E4) nos componentes solidos e no ar
-C     * Demais parametros de transporte mantidos na definicao padrao (0.0)
+C     * Gas sensivel (Gas_150.mat): EABS = 100 eV (1.0E2), C1 = 0.2,
+C       C2 = 0.2, WCC = 100 eV (1.0E2) e WCR = 100 eV (1.0E2)
+C     * Componentes solidos e ar: EABS = 10 keV (1.0E4), C1 = 0.2,
+C       C2 = 0.2, WCC = 10 keV (1.0E4) e WCR = 10 keV (1.0E4)
 C - Definicao Geometrica (DSMAX):
 C     * Passo maximo de transporte fixado em 0,1 cm nos corpos 2, 3 e 4
 C       (cilindro central e calotas superior/inferior do gas sensivel)
