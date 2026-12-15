@@ -1,7 +1,7 @@
 // ==========================================================================
 // ARGON 2.0 - Autonomous Radiometric Geiger with Online Networking
+// Versão: 2.6
 // Autor: Rodrigo Barros Paes - FURG
-// Data: 25/11/2026
 // ==========================================================================
 
 #include <Arduino.h>
@@ -45,8 +45,8 @@
 #define BATT_PLAUSIBLE_MIN_V  2.50f
 #define BATT_PLAUSIBLE_MAX_V  4.40f
 
-const char* server     = "api.thingspeak.com";
-String writeApiKey     = "SUA_THINGSPEAK_WRITE_API_KEY"; // Write API Key do canal ARGON 2.0
+const char* server = "api.thingspeak.com";
+String writeApiKey = "SUA_THINGSPEAK_WRITE_API_KEY";
 
 // ==========================================================================
 // 4. VARIÁVEIS GLOBAIS
@@ -65,16 +65,17 @@ const unsigned long feedbackDurMs = 20;
 
 // Modo Lento: 10 amostras de 60s (janela 10 min)
 const int slowHistorySize = 10;
-int slowHistory[slowHistorySize] = {0};
+unsigned long slowHistory[slowHistorySize] = {0};
 int slowIndex = 0, slowSamples = 0;
 
 // Modo Rápido: 10 amostras de 10s (janela 100 s)
 const int fastHistorySize = 10;
-int fastHistory[fastHistorySize] = {0};
+unsigned long fastHistory[fastHistorySize] = {0};
 int fastIndex = 0, fastSamples = 0;
 
 float averageCpm         = 0.0f;
 float stdDevCpm          = 0.0f;
+float stdErrCpm          = 0.0f;
 float correctedCpm       = 0.0f;
 float correctedStdDevCpm = 0.0f;
 float currentCps         = 0.0f;
@@ -189,28 +190,15 @@ void updateTelemetry(bool forceImmediate = false) {
 }
 
 // ==========================================================================
-// ENVIO THINGSPEAK — formato oficial + diagnóstico
+// 7. ENVIO THINGSPEAK
 // ==========================================================================
-void sendThingSpeak(int lastMinuteCounts) {
-  if (!wifiEnabled) {
-    Serial.println("[TS] WiFi desabilitado no menu. Envio ignorado.");
-    return;
-  }
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.print("[TS] WiFi nao conectado. Status=");
-    Serial.println(WiFi.status());
-    return;
-  }
-
-  Serial.print("[TS] Conectando a ");
-  Serial.print(server);
-  Serial.println(":80 ...");
+void sendThingSpeak(unsigned long lastMinuteCounts) {
+  if (!wifiEnabled || WiFi.status() != WL_CONNECTED) return;
 
   if (!client.connect(server, 80)) {
-    Serial.println("[TS] FALHA no client.connect() -> sem DNS/internet/bloqueio?");
+    Serial.println("[TS] Falha na conexao TCP.");
     return;
   }
-  Serial.println("[TS] TCP conectado.");
 
   String postStr = "api_key=" + writeApiKey;
   postStr += "&field1=" + String(lastMinuteCounts);
@@ -221,42 +209,29 @@ void sendThingSpeak(int lastMinuteCounts) {
   postStr += "&field6=" + String(battFilteredV, 2);
   postStr += "&field7=" + String(hvDisplayV);
 
-  Serial.print("[TS] Body ("); Serial.print(postStr.length()); Serial.print(" bytes): ");
-  Serial.println(postStr);
-
   client.print("POST /update HTTP/1.1\r\n");
   client.print("Host: api.thingspeak.com\r\n");
   client.print("Connection: close\r\n");
   client.print("Content-Type: application/x-www-form-urlencoded\r\n");
-  client.print("Content-Length: ");
-  client.print(postStr.length());
-  client.print("\r\n\r\n");
-
-  size_t written = client.print(postStr);
-  Serial.print("[TS] Bytes escritos no socket: ");
-  Serial.println(written);
+  client.print("Content-Length: " + String(postStr.length()) + "\r\n\r\n");
+  client.print(postStr);
 
   unsigned long t0 = millis();
-  while (client.available() == 0 && (millis() - t0) < 5000) {
+  while (client.available() == 0 && (millis() - t0) < 2500) {
     delay(10);
   }
 
   if (client.available() == 0) {
-    Serial.println("[TS] SEM RESPOSTA do servidor (timeout 5s).");
+    Serial.println("[TS] Timeout na resposta do servidor.");
   } else {
-    Serial.println("[TS] Resposta do ThingSpeak:");
-    while (client.available()) {
-      Serial.write(client.read());
-    }
-    Serial.println();
+    Serial.println("[TS] Dados enviados com sucesso.");
   }
 
   client.stop();
-  Serial.println("[TS] Conexao encerrada.\n");
 }
 
 // ==========================================================================
-// 7. DESLIGAMENTO
+// 8. DESLIGAMENTO
 // ==========================================================================
 void enterShutdownMode(const char* reasonLine1, const char* reasonLine2) {
   digitalWrite(BUZZER_PIN, LOW);
@@ -268,11 +243,9 @@ void enterShutdownMode(const char* reasonLine1, const char* reasonLine2) {
     client.print("Host: api.thingspeak.com\r\n");
     client.print("Connection: close\r\n");
     client.print("Content-Type: application/x-www-form-urlencoded\r\n");
-    client.print("Content-Length: ");
-    client.print(postStr.length());
-    client.print("\r\n\r\n");
+    client.print("Content-Length: " + String(postStr.length()) + "\r\n\r\n");
     client.print(postStr);
-    delay(400);
+    delay(300);
     client.stop();
   }
 
@@ -300,11 +273,11 @@ void enterShutdownMode(const char* reasonLine1, const char* reasonLine2) {
 }
 
 // ==========================================================================
-// 8. ESTATÍSTICA
+// 9. ESTATÍSTICA
 // ==========================================================================
-void computeStatistics(const int* buffer, int count, float scaleToCpm) {
+void computeStatistics(const unsigned long* buffer, int count, float scaleToCpm) {
   if (count <= 0) {
-    averageCpm = stdDevCpm = correctedCpm = correctedStdDevCpm = 0.0f;
+    averageCpm = stdDevCpm = stdErrCpm = correctedCpm = correctedStdDevCpm = 0.0f;
     return;
   }
 
@@ -317,12 +290,14 @@ void computeStatistics(const int* buffer, int count, float scaleToCpm) {
   if (count > 1) {
     float sqSum = 0.0f;
     for (int i = 0; i < count; i++) {
-      float val = buffer[i] * scaleToCpm;
-      sqSum += (val - averageCpm) * (val - averageCpm);
+      float diff = (buffer[i] * scaleToCpm) - averageCpm;
+      sqSum += diff * diff;
     }
     stdDevCpm = sqrt(sqSum / (count - 1));
+    stdErrCpm = stdDevCpm / sqrt((float)count);
   } else {
     stdDevCpm = sqrt((float)buffer[0]) * scaleToCpm;
+    stdErrCpm = stdDevCpm;
   }
 
   float mCps  = averageCpm / 60.0f;
@@ -333,7 +308,7 @@ void computeStatistics(const int* buffer, int count, float scaleToCpm) {
 }
 
 // ==========================================================================
-// 9. BOTÃO
+// 10. BOTÃO
 // ==========================================================================
 void handleButton() {
   static bool buttonState         = HIGH;
@@ -401,8 +376,8 @@ void handleButton() {
           if (fastMode) computeStatistics(fastHistory, fastSamples, 6.0f);
           else          computeStatistics(slowHistory, slowSamples, 1.0f);
           break;
-        case 1: setWifiState(!wifiEnabled);        break;
-        case 2: soundEnabled = !soundEnabled;      break;
+        case 1: setWifiState(!wifiEnabled);         break;
+        case 2: soundEnabled = !soundEnabled;       break;
         case 3: displayAlwaysOn = !displayAlwaysOn; break;
       }
       saveSettings();
@@ -415,7 +390,7 @@ void handleButton() {
 }
 
 // ==========================================================================
-// 10. RENDER
+// 11. RENDER
 // ==========================================================================
 void renderDisplay() {
   if (!displayIsOn) return;
@@ -527,7 +502,7 @@ void renderDisplay() {
 }
 
 // ==========================================================================
-// 11. SETUP
+// 12. SETUP
 // ==========================================================================
 void setup() {
   pinMode(POWER_HOLD_PIN, OUTPUT);
@@ -587,7 +562,7 @@ void setup() {
 }
 
 // ==========================================================================
-// 12. LOOP PRINCIPAL
+// 13. LOOP PRINCIPAL
 // ==========================================================================
 void loop() {
   unsigned long now = millis();
@@ -616,12 +591,13 @@ void loop() {
 
   // 4. Telemetria (250 ms)
   if (now - lastTelemetryReadMs >= 250) {
-    updateTelemetry(false);
     lastTelemetryReadMs = now;
+    updateTelemetry(false);
   }
 
   // 5. Proteção de bateria
   if (now - lastBattSafetyMs >= 10000) {
+    lastBattSafetyMs = now;
     static uint8_t lowBattConfirm = 0;
     const bool batteryLikelyPresent =
         (battFilteredV > BATT_PLAUSIBLE_MIN_V && battFilteredV < BATT_PLAUSIBLE_MAX_V);
@@ -634,7 +610,6 @@ void loop() {
     } else {
       lowBattConfirm = 0;
     }
-    lastBattSafetyMs = now;
   }
 
   // 6. Reconexão WiFi manual
@@ -645,23 +620,24 @@ void loop() {
     }
   }
 
-  // 7. Tick de 1 s (Dose Acumulada)
+  // 7. Tick de 1 s (Dose Acumulada — sem deriva)
   if (now - lastSecondTickMs >= 1000) {
     noInterrupts();
     unsigned long cpsNow = secondPulseCount;
     secondPulseCount = 0;
+    lastSecondTickMs += 1000;
     interrupts();
 
     currentCps = (float)cpsNow;
     accumulatedUsv += (currentCps * CPM_TO_USV_FACTOR) / 60.0f;
-    lastSecondTickMs = now;
   }
 
-  // 8. Tick de 10 s (Modo Rápido)
+  // 8. Tick de 10 s (Modo Rápido — sem deriva)
   if (now - lastFastTickMs >= 10000) {
     noInterrupts();
-    int c10sNow = (int)fastPulseCount;
+    unsigned long c10sNow = fastPulseCount;
     fastPulseCount = 0;
+    lastFastTickMs += 10000;
     interrupts();
 
     fastHistory[fastIndex] = c10sNow;
@@ -671,14 +647,14 @@ void loop() {
     if (fastMode) {
       computeStatistics(fastHistory, fastSamples, 6.0f);
     }
-    lastFastTickMs = now;
   }
 
-  // 9. Tick de 1 min (Modo Lento + ThingSpeak)
+  // 9. Tick de 1 min (Modo Lento + ThingSpeak — sem deriva)
   if (now - lastMinuteTickMs >= 60000) {
     noInterrupts();
-    int cpmNow = (int)minutePulseCount;
+    unsigned long cpmNow = minutePulseCount;
     minutePulseCount = 0;
+    lastMinuteTickMs += 60000;
     interrupts();
 
     slowHistory[slowIndex] = cpmNow;
@@ -690,7 +666,6 @@ void loop() {
     }
 
     sendThingSpeak(cpmNow);
-    lastMinuteTickMs = now;
   }
 
   // 10. Auto-off do display
@@ -701,7 +676,7 @@ void loop() {
 
   // 11. Render (4 Hz)
   if (displayIsOn && (now - lastDisplayUpdateMs >= 250)) {
-    renderDisplay();
     lastDisplayUpdateMs = now;
+    renderDisplay();
   }
 }
